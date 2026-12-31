@@ -1,4 +1,5 @@
 import "server-only";
+import { randomBytes } from "node:crypto";
 import { Redis } from "@upstash/redis";
 import bcrypt from "bcryptjs";
 
@@ -41,6 +42,21 @@ export async function getUser(): Promise<User> {
   const user = await db.get<User>(USER_KEY);
   if (!user) throw new Error("Could not initialise the account");
   return user;
+}
+
+/** Cookie signing key: SESSION_SECRET if set, otherwise a random one kept in Redis. */
+export async function getSessionSecret(): Promise<string> {
+  const configured = process.env.SESSION_SECRET;
+  if (configured) {
+    if (configured.length < 32) throw new Error("SESSION_SECRET is too short");
+    return configured;
+  }
+  const db = redis();
+  const key = "ojt:session-secret";
+  await db.set(key, randomBytes(32).toString("base64"), { nx: true });
+  const value = await db.get<string>(key);
+  if (!value) throw new Error("Could not initialise the session secret");
+  return value;
 }
 
 export async function saveUser(user: User) {

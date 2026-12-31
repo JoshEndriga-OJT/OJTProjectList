@@ -2,23 +2,19 @@ import "server-only";
 import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { jwtVerify, SignJWT } from "jose";
-import { getUser, type User } from "./store";
+import { getSessionSecret, getUser, type User } from "./store";
 
 const COOKIE = "session";
 const MAX_AGE = 60 * 60 * 24 * 7;
 
-function secret() {
-  const value = process.env.SESSION_SECRET;
-  if (!value || value.length < 32) throw new Error("SESSION_SECRET is missing or too short");
-  return new TextEncoder().encode(value);
-}
+const secret = async () => new TextEncoder().encode(await getSessionSecret());
 
 export async function createSession(user: User) {
   const token = await new SignJWT({ v: user.version })
     .setProtectedHeader({ alg: "HS256" })
     .setIssuedAt()
     .setExpirationTime(`${MAX_AGE}s`)
-    .sign(secret());
+    .sign(await secret());
 
   (await cookies()).set(COOKIE, token, {
     httpOnly: true,
@@ -37,7 +33,7 @@ export async function getSessionUser(): Promise<User | null> {
   const token = (await cookies()).get(COOKIE)?.value;
   if (!token) return null;
 
-  const key = secret();
+  const key = await secret();
   let version: unknown;
   try {
     ({ payload: { v: version } } = await jwtVerify(token, key, { algorithms: ["HS256"] }));
