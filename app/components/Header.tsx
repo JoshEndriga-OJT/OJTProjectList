@@ -1,12 +1,13 @@
 import Link from "next/link";
 import { logout } from "../actions";
+import NavLinks from "./NavLinks";
 
-export default function Header({ username }: { username: string }) {
+export default function Header() {
   return (
     <header className="header">
       <Link href="/" className="brand">OJT Project List</Link>
       <nav>
-        <Link href="/profile" className="user">{username}</Link>
+        <NavLinks />
         <form action={logout}>
           <button className="button ghost">Log out</button>
         </form>

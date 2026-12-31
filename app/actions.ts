@@ -3,7 +3,10 @@
 import { redirect } from "next/navigation";
 import bcrypt from "bcryptjs";
 import { clientId, createSession, destroySession, requireUser } from "@/lib/auth";
-import { clearAttempts, DEFAULT_PASSWORD, getUser, saveUser, takeAttempt } from "@/lib/store";
+import { revalidatePath } from "next/cache";
+import { getProjects } from "@/lib/github";
+import { clearAttempts, DEFAULT_PASSWORD, getUser, saveUser, setOverride, takeAttempt } from "@/lib/store";
+import { safeUrl } from "@/lib/url";
 
 export type FormState = { error?: string; success?: string; username?: string };
 
@@ -87,4 +90,35 @@ export async function updateProfile(_: FormState, form: FormData): Promise<FormS
   }
   if (wasForced) redirect("/");
   return { success: "Profile saved.", username };
+}
+
+export async function saveProject(_: FormState, form: FormData): Promise<FormState> {
+  const user = await requireUser();
+  if (user.mustChangePassword) redirect("/profile");
+
+  const id = Number(field(form, "id"));
+  const reset = field(form, "intent") === "reset";
+  const name = field(form, "name").trim();
+  const rawUrl = field(form, "url").trim();
+  const url = safeUrl(rawUrl);
+
+  if (!reset && name.length > 60) return { error: "Name must be 60 characters or fewer." };
+  if (!reset && rawUrl && (!url || rawUrl.length > 300)) return { error: "Enter a valid http or https URL." };
+
+  try {
+    const project = (await getProjects()).find((p) => p.id === id);
+    if (!project) return { error: "That project no longer exists." };
+
+    // Only store what differs from GitHub, so untouched fields keep following it.
+    const value = {
+      ...(name && name !== project.name && { name }),
+      ...(url && url !== project.liveUrl && { url }),
+    };
+    await setOverride(id, !reset && Object.keys(value).length ? value : null);
+  } catch (error) {
+    console.error("project update failed", error);
+    return { error: UNAVAILABLE };
+  }
+  revalidatePath("/");
+  return { success: "Saved." };
 }

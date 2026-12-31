@@ -78,6 +78,31 @@ export async function getSessionSecret(): Promise<string> {
   return value;
 }
 
+const OVERRIDES_PATH = "overrides.json";
+
+/** Manual corrections, keyed by repo id. They only affect this site. */
+export type Overrides = Record<string, { name?: string; url?: string }>;
+
+export async function getOverrides(): Promise<Overrides> {
+  return (await read<Overrides>(OVERRIDES_PATH))?.data ?? {};
+}
+
+/** Replaces one repo's override (null removes it) without losing parallel edits to others. */
+export async function setOverride(id: number, value: Overrides[string] | null) {
+  for (let retry = 0; ; retry++) {
+    const current = await read<Overrides>(OVERRIDES_PATH);
+    const next = { ...current?.data };
+    if (value) next[id] = value;
+    else delete next[id];
+    try {
+      await write(OVERRIDES_PATH, next, current ? { allowOverwrite: true, ifMatch: current.etag } : {});
+      return;
+    } catch (error) {
+      if (retry === 3) throw error;
+    }
+  }
+}
+
 const attemptsPath = (client: string) => `attempts/${createHash("sha256").update(client).digest("hex")}.json`;
 
 /**

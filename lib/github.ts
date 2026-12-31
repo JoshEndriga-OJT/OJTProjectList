@@ -1,8 +1,11 @@
 import "server-only";
+import { safeUrl } from "./url";
 
 export const OWNER = "JoshEndriga-OJT";
 
 export type Project = {
+  /** GitHub repo id: stays the same when a repo is renamed. */
+  id: number;
   name: string;
   description: string | null;
   language: string | null;
@@ -12,6 +15,7 @@ export type Project = {
 };
 
 type Repo = {
+  id: number;
   name: string;
   description: string | null;
   language: string | null;
@@ -20,18 +24,6 @@ type Repo = {
   homepage: string | null;
   private: boolean;
 };
-
-/** Accepts only http(s) links, so a repo's Website field can't inject other schemes. */
-function safeUrl(value: string | null): string | null {
-  if (!value?.trim()) return null;
-  const raw = value.trim();
-  try {
-    const url = new URL(/^[a-z][a-z0-9+.-]*:/i.test(raw) ? raw : `https://${raw}`);
-    return url.protocol === "https:" || url.protocol === "http:" ? url.href : null;
-  } catch {
-    return null;
-  }
-}
 
 export async function getProjects(): Promise<Project[]> {
   const repos: Repo[] = [];
@@ -58,6 +50,7 @@ export async function getProjects(): Promise<Project[]> {
     .filter((repo) => !repo.private) // a token must never expose private repos
     .sort((a, b) => b.pushed_at.localeCompare(a.pushed_at))
     .map((repo) => ({
+      id: repo.id,
       name: repo.name,
       description: repo.description,
       language: repo.language,

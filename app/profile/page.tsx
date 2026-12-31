@@ -6,7 +6,7 @@ export default async function ProfilePage() {
   const user = await requireUser();
   return (
     <>
-      <Header username={user.username} />
+      <Header />
       <main className="auth">
         <h1>Profile</h1>
         {user.mustChangePassword && (
