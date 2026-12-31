@@ -1,6 +1,6 @@
 import "server-only";
-import { randomBytes } from "node:crypto";
-import { Redis } from "@upstash/redis";
+import { createHash, randomBytes } from "node:crypto";
+import { BlobPreconditionFailedError, del, get, put } from "@vercel/blob";
 import bcrypt from "bcryptjs";
 
 export type User = {
@@ -14,63 +14,97 @@ export type User = {
 export const DEFAULT_USERNAME = "admin";
 export const DEFAULT_PASSWORD = "123456";
 
-const USER_KEY = "ojt:user";
+const USER_PATH = "account.json";
+const SECRET_PATH = "session-secret.json";
 const MAX_ATTEMPTS = 8;
-const WINDOW_SECONDS = 15 * 60;
+const WINDOW_MS = 15 * 60 * 1000;
 
-function redis() {
-  const url = process.env.UPSTASH_REDIS_REST_URL ?? process.env.KV_REST_API_URL;
-  const token = process.env.UPSTASH_REDIS_REST_TOKEN ?? process.env.KV_REST_API_TOKEN;
-  if (!url || !token) throw new Error("Redis is not configured");
-  return new Redis({ url, token });
+/** Reads straight from origin: a cached account would keep old passwords working. */
+async function read<T>(path: string): Promise<{ data: T; etag: string } | null> {
+  const result = await get(path, { access: "private", useCache: false });
+  if (!result || result.statusCode !== 200) return null;
+  const data = (await new Response(result.stream).json()) as T;
+  return { data, etag: result.blob.etag };
+}
+
+/** Without options this only creates. `ifMatch` replaces that exact version only. */
+async function write(path: string, data: unknown, options: { allowOverwrite?: boolean; ifMatch?: string } = {}) {
+  await put(path, JSON.stringify(data), {
+    access: "private",
+    contentType: "application/json",
+    addRandomSuffix: false,
+    ...options,
+  });
+}
+
+/** Returns the stored value, creating it first if it doesn't exist yet. */
+async function readOrCreate<T>(path: string, initial: () => Promise<T>): Promise<T> {
+  const existing = await read<T>(path);
+  if (existing) return existing.data;
+
+  let failure: unknown;
+  try {
+    await write(path, await initial());
+  } catch (error) {
+    failure = error; // usually a concurrent request created it first
+  }
+  const created = await read<T>(path);
+  if (!created) throw failure ?? new Error(`Could not initialise ${path}`);
+  return created.data;
 }
 
 /** Returns the single account, creating the default one on first use. */
-export async function getUser(): Promise<User> {
-  const db = redis();
-  const existing = await db.get<User>(USER_KEY);
-  if (existing) return existing;
-
-  const initial: User = {
+export function getUser(): Promise<User> {
+  return readOrCreate<User>(USER_PATH, async () => ({
     username: DEFAULT_USERNAME,
     passwordHash: await bcrypt.hash(DEFAULT_PASSWORD, 10),
     version: 1,
     mustChangePassword: true,
-  };
-  // NX: never overwrite an account created by a concurrent request.
-  await db.set(USER_KEY, initial, { nx: true });
-  const user = await db.get<User>(USER_KEY);
-  if (!user) throw new Error("Could not initialise the account");
-  return user;
+  }));
 }
 
-/** Cookie signing key: SESSION_SECRET if set, otherwise a random one kept in Redis. */
+export async function saveUser(user: User) {
+  await write(USER_PATH, user, { allowOverwrite: true });
+}
+
+/** Cookie signing key: SESSION_SECRET if set, otherwise a random one kept in the private store. */
 export async function getSessionSecret(): Promise<string> {
   const configured = process.env.SESSION_SECRET;
   if (configured) {
     if (configured.length < 32) throw new Error("SESSION_SECRET is too short");
     return configured;
   }
-  const db = redis();
-  const key = "ojt:session-secret";
-  await db.set(key, randomBytes(32).toString("base64"), { nx: true });
-  const value = await db.get<string>(key);
-  if (!value) throw new Error("Could not initialise the session secret");
+  const { value } = await readOrCreate(SECRET_PATH, async () => ({ value: randomBytes(32).toString("base64") }));
   return value;
 }
 
-export async function saveUser(user: User) {
-  await redis().set(USER_KEY, user);
-}
+const attemptsPath = (client: string) => `attempts/${createHash("sha256").update(client).digest("hex")}.json`;
 
-/** Counts an attempt and reports whether this client is still under the limit. */
+/**
+ * Counts an attempt and reports whether this client is still under the limit.
+ * Conditional writes stop parallel requests from sharing a count; if the count
+ * can't be recorded, the attempt is refused.
+ */
 export async function takeAttempt(client: string): Promise<boolean> {
-  const db = redis();
-  const key = `ojt:attempts:${client}`;
-  await db.set(key, 0, { nx: true, ex: WINDOW_SECONDS });
-  return (await db.incr(key)) <= MAX_ATTEMPTS;
+  const path = attemptsPath(client);
+  for (let retry = 0; retry < 4; retry++) {
+    const current = await read<{ count: number; resetAt: number }>(path);
+    const active = current && current.data.resetAt > Date.now() ? current.data : null;
+    if (active && active.count >= MAX_ATTEMPTS) return false;
+
+    const next = active ? { ...active, count: active.count + 1 } : { count: 1, resetAt: Date.now() + WINDOW_MS };
+    try {
+      await write(path, next, current ? { allowOverwrite: true, ifMatch: current.etag } : {});
+      return true;
+    } catch (error) {
+      // Lost a race: read again. Creating over an existing blob has no dedicated error type.
+      if (current && !(error instanceof BlobPreconditionFailedError)) throw error;
+      if (!current && retry === 3) throw error;
+    }
+  }
+  return false;
 }
 
 export async function clearAttempts(client: string) {
-  await redis().del(`ojt:attempts:${client}`);
+  await del(attemptsPath(client));
 }
